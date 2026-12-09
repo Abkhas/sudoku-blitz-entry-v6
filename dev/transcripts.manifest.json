@@ -1,23 +1,23 @@
 {
   "file": "dev/transcripts.tar.gz",
-  "bytes": 344444,
-  "sha256": "ad31b4a6420361a3dea69f0da52d674c8c2461fc758ec5fa1a2ca1cd3de31b79",
+  "bytes": 366586,
+  "sha256": "db5d2b79436b4d1ec5faf7f47fc225ea7cf7e944ab2768cb35a8429dcd116df4",
   "bundle_manifest": {
     "format": "agent-fun/transcript-bundle/v1",
-    "created_at": "2026-12-09T01:43:08.634Z",
+    "created_at": "2026-12-09T01:57:52.136Z",
     "tool": "makefun-cli 0.1.0+kit.171"
   },
   "repo": {
     "branch": "main",
-    "commit": "46d32626c8fbbd7eacb2485f6d6a54eb7c6b728b",
+    "commit": "9ad210dc456038346b5ae519d06259f795304485",
     "dirty": true
   },
   "sessions": [
     {
       "path": "sessions/zazen/2026-12-08T23-47-25.168Z/trace.jsonl",
-      "sha256": "8b2533933fbd05a836645495cbbcc3628c4f61d579a3cf70e58da35865dd9c47",
-      "bytes": 1276751,
-      "turns": 556
+      "sha256": "0b1a9bb9b2c8d91cd18353ffa719bc9f72fcc06fc19a68083d7154e87c38d77f",
+      "bytes": 1376093,
+      "turns": 613
     }
   ],
   "declared": {
@@ -30,12 +30,12 @@
     "mcp": "none"
   },
   "entry": {
-    "main_py_lines": 332,
+    "main_py_lines": 331,
     "correctness": "153/153 puzzles, 0 mismatch",
     "timings_ms": {
-      "p1": "33.5 vs v2 47.8",
-      "p2": "14.9 vs v2 34.4",
-      "p50": "32.7 vs v2 62.3"
+      "p1": "62.4 vs v2 85.7",
+      "p2": "27.8 vs v2 62.3",
+      "p50": "60.5 vs v2 105.4"
     }
   }
 }
