@@ -1,63 +1,63 @@
 """Sudoku Blitz entry: a bitmask Sudoku solver.
 
-The program reads one batch file from the input directory and writes the
-matching answer file to the output directory.  Standard input and standard
-output are never touched.
+One batch file is read from the input directory, and one answer file is
+written to the output directory.  Standard input and standard output are
+never used.
 
-Each puzzle is solved by one backtracking search:
+Each puzzle is solved by a single backtracking search:
 
-    init  ->  propagate to fixpoint  ->  branch  ->  propagate again
+    set up  ->  propagate to fixpoint  ->  pick a cell  ->  propagate again
 
-Propagation has two stages.  The naked-single stage drains a queue of cells
-that have been reduced to a single candidate; every placement forward-checks
-its 20 peers and queues any peer that drops to one candidate.  The
-hidden-single stage sweeps the 27 units for a digit with exactly one place
-left in that unit, placing the first one it finds and resuming the sweep at
-that unit.  The two stages alternate until a full round places nothing, and
-only then does the search branch.
+Propagation alternates two stages.  Naked singles come off a queue: placing
+one digit forward-checks the cell's 20 peers, and any peer reduced to a
+single candidate joins the queue.  Hidden singles come from a sweep of the
+27 units: a digit that still has exactly one possible cell in a unit must go
+there, so it is placed at once and the sweep resumes from that unit.  The two
+stages repeat until a whole round places nothing; only then does the search
+branch.
 
-Branching picks the unsolved cell with the fewest candidates (MRV), breaks
-ties by degree (how many peers are still unsolved), and tries values
-least-constraining first.  The mutable state is snapshotted before the value
-loop and restored between attempts.
+The branch cell is the unsolved cell with the fewest candidates (MRV), with
+ties broken by degree, the count of peers still unsolved.  Its candidates are
+tried least-constraining first.  The mutable state is copied once before the
+value loop and put back before each retry.
 
-Every table is built once at import: peers per cell, the 27 units, popcount
-for 9-bit candidate masks, and a mask-to-character table.  Nothing is kept
-between puzzles except a memo of answers for repeated puzzle strings.
+Tables are built at import: peers per cell, the 27 units, a popcount lookup
+for nine-bit candidate masks, and a mask-to-character lookup.  Between
+puzzles nothing survives except a memo of answers for repeated puzzle lines.
 
-The hot routines take their free variables as default arguments.  That turns
-each name into a local (LOAD_FAST) instead of a closure cell (LOAD_DEREF),
-which is worth a few percent over the whole batch.
+The hot routines bind their free names as default arguments.  That turns each
+name into a local load rather than a closure lookup, which is worth a few
+percent over a whole batch.
 """
 
 import os
 
-# A grid is 81 cells, one per position in row-major order; a candidate mask
-# has one bit per digit, so nine digits fit in a small integer.
+# 81 cells in row-major order; a candidate mask has one bit per digit, so
+# nine digits fit in a small integer.
 CELLS = 81
 DIGITS = 9
 FULL = 0x1FF
-BLANK = 0x2E          # ord(".")
-ONE = 0x31            # ord("1")
+EMPTY = 0x2E          # ord(".")
+DIGIT_BASE = 0x31     # ord("1")
 
-# POP[mask] is how many digits a candidate mask still allows.
-POP = [mask.bit_count() for mask in range(FULL + 1)]
+# BITS[mask] counts the digits that a candidate mask still allows.
+BITS = [mask.bit_count() for mask in range(FULL + 1)]
 
 # Cell classification, indexed by cell number.
-ROW = [cell // DIGITS for cell in range(CELLS)]
-COL = [cell % DIGITS for cell in range(CELLS)]
-BOX = [(cell // 27) * 3 + (cell % DIGITS) // 3 for cell in range(CELLS)]
+CELL_ROW = [cell // DIGITS for cell in range(CELLS)]
+CELL_COL = [cell % DIGITS for cell in range(CELLS)]
+CELL_BOX = [(cell // 27) * 3 + (cell % DIGITS) // 3 for cell in range(CELLS)]
 
 
-def _build_peers():
-    """Return, for each cell, the 20 cells sharing its row, column or box.
+def _peer_table():
+    """Return, per cell, the 20 cells in its row, column and box.
 
-    Rows and columns come first, then the box; the cell itself is skipped in
-    all three groups so that PEERS[cell] has no self-reference.
+    Rows and columns are listed first, then the box; the cell itself is left
+    out of all three groups, so no entry contains its own index.
     """
-    peers = []
+    table = []
     for cell in range(CELLS):
-        r, c = ROW[cell], COL[cell]
+        r, c = CELL_ROW[cell], CELL_COL[cell]
         group = [r * DIGITS + k for k in range(DIGITS) if k != c]
         group += [k * DIGITS + c for k in range(DIGITS) if k != r]
         band, stack = (r // 3) * 3, (c // 3) * 3
@@ -66,242 +66,241 @@ def _build_peers():
                 if dr == r % 3 and dc == c % 3:
                     continue
                 group.append((band + dr) * DIGITS + stack + dc)
-        peers.append(tuple(group))
-    return tuple(peers)
+        table.append(tuple(group))
+    return tuple(table)
 
 
-def _build_units():
-    """Return the 27 units: nine rows, nine columns and nine boxes."""
-    units = []
+def _unit_table():
+    """Return the 27 units: nine rows, then nine columns, then nine boxes."""
+    table = []
     for r in range(DIGITS):
-        units.append(tuple(r * DIGITS + c for c in range(DIGITS)))
+        table.append(tuple(r * DIGITS + c for c in range(DIGITS)))
     for c in range(DIGITS):
-        units.append(tuple(r * DIGITS + c for r in range(DIGITS)))
+        table.append(tuple(r * DIGITS + c for r in range(DIGITS)))
     for band in range(3):
         for stack in range(3):
-            units.append(tuple(
+            table.append(tuple(
                 (band * 3 + dr) * DIGITS + stack * 3 + dc
                 for dr in range(3)
                 for dc in range(3)
             ))
-    return tuple(units)
+    return tuple(table)
 
 
-PEERS = _build_peers()
-UNITS = _build_units()
+PEERS = _peer_table()
+UNITS = _unit_table()
 
-# Digit character for a single-bit mask; 0 stands for "no digit".
-CHAR = [0] * (FULL + 1)
-for _digit in range(DIGITS):
-    CHAR[1 << _digit] = ONE + _digit
+# Character for a single-bit mask; 0 means "no digit".
+DIGIT_CHAR = [0] * (FULL + 1)
+for _d in range(DIGITS):
+    DIGIT_CHAR[1 << _d] = DIGIT_BASE + _d
 
 
-def _mask_givens(puz, row_mask, col_mask, box_mask):
-    """Fill the row, column and box digit masks from the puzzle's clues.
+def _seed_masks(puz, rows, cols, boxes):
+    """Mark every clue's digit as used in its row, column and box.
 
-    Only the clues seed these masks: the solver never needs them again once
-    the candidate masks are built, because forward checking works on `cand`.
+    The clues are needed only to build the candidate masks.  After that the
+    search works from candidate masks alone and never consults these three
+    tables again.
     """
     for cell in range(CELLS):
         ch = puz[cell]
-        if ch != BLANK:
-            bit = 1 << (ch - ONE)
-            row_mask[ROW[cell]] |= bit
-            col_mask[COL[cell]] |= bit
-            box_mask[BOX[cell]] |= bit
+        if ch != EMPTY:
+            bit = 1 << (ch - DIGIT_BASE)
+            rows[CELL_ROW[cell]] |= bit
+            cols[CELL_COL[cell]] |= bit
+            boxes[CELL_BOX[cell]] |= bit
 
 
 def _solve(puz):
     """Solve one 81-byte puzzle; return its 81-byte solution, or None."""
-    grid = bytearray(puz)       # givens stay in place; blanks stay "."
-    cand = [0] * CELLS          # candidate mask per cell, 0 once placed
-    row_mask = [0] * DIGITS
-    col_mask = [0] * DIGITS
-    box_mask = [0] * DIGITS
-    _mask_givens(puz, row_mask, col_mask, box_mask)
+    board = bytearray(puz)      # clues stay put; blanks stay empty
+    allowed = [0] * CELLS       # candidate mask per cell, 0 once placed
+    rows = [0] * DIGITS
+    cols = [0] * DIGITS
+    boxes = [0] * DIGITS
+    _seed_masks(puz, rows, cols, boxes)
 
-    uns = []                # unsolved cells, in no particular order
-    pos = [-1] * CELLS      # cell -> its index in uns
-    stack = []              # naked singles waiting to be placed
+    open_cells = []         # unsolved cells, in no particular order
+    slot = [-1] * CELLS     # cell -> index in open_cells
+    queue = []              # cells reduced to a single candidate
     for cell in range(CELLS):
-        if grid[cell] == BLANK:
-            mask = FULL ^ (row_mask[ROW[cell]]
-                           | col_mask[COL[cell]]
-                           | box_mask[BOX[cell]])
-            cand[cell] = mask
-            pos[cell] = len(uns)
-            uns.append(cell)
+        if board[cell] == EMPTY:
+            mask = FULL ^ (rows[CELL_ROW[cell]]
+                           | cols[CELL_COL[cell]]
+                           | boxes[CELL_BOX[cell]])
+            allowed[cell] = mask
+            slot[cell] = len(open_cells)
+            open_cells.append(cell)
             if mask & (mask - 1) == 0:
-                stack.append(cell)
+                queue.append(cell)
 
-    def place(i, b, cand=cand, grid=grid, pos=pos, uns=uns,
-              push=stack.append, PEERS=PEERS, CHAR=CHAR):
-        """Assign digit bit `b` to cell `i` and forward-check its peers.
+    def assign(i, bit, allowed=allowed, board=board, slot=slot,
+               open_cells=open_cells, push=queue.append, PEERS=PEERS,
+               DIGIT_CHAR=DIGIT_CHAR):
+        """Place digit `bit` at cell `i`, then forward-check its peers.
 
-        The cell leaves `uns` by a swap with the last entry, so removal is
-        O(1).  Every peer that still allows the digit loses it; a peer left
-        with no candidate is a contradiction, and one left with a single
-        candidate is queued for the naked-single stage.  Returns False on a
-        contradiction, True otherwise.
+        The cell leaves open_cells by swapping places with the last entry,
+        which keeps removal constant time.  Each peer that still allowed the
+        digit loses it: a peer with no candidate left is a contradiction, and
+        a peer with just one left joins the queue.  Returns False on a
+        contradiction.
         """
-        grid[i] = CHAR[b]
-        cand[i] = 0
-        j = pos[i]
-        last = uns[-1]
-        uns[j] = last
-        pos[last] = j
-        uns.pop()
-        pos[i] = -1
+        board[i] = DIGIT_CHAR[bit]
+        allowed[i] = 0
+        j = slot[i]
+        last = open_cells[-1]
+        open_cells[j] = last
+        slot[last] = j
+        open_cells.pop()
+        slot[i] = -1
         for p in PEERS[i]:
-            cp = cand[p]
-            if cp & b:
-                cp2 = cp ^ b
-                if cp2:
-                    cand[p] = cp2
-                    if not cp2 & (cp2 - 1):
+            cp = allowed[p]
+            if cp & bit:
+                left = cp ^ bit
+                if left:
+                    allowed[p] = left
+                    if not left & (left - 1):
                         push(p)
                 else:
                     return False
         return True
 
-    startbox = [0]
+    last_unit = [0]
 
-    def hidden_one(units=UNITS, cand=cand, place=place, startbox=startbox):
-        """Place one hidden single if any unit has one.
+    def hidden_single(units=UNITS, allowed=allowed, assign=assign,
+                      last_unit=last_unit):
+        """Place one hidden single, if some unit has one.
 
-        For a unit, `seen` is the union of its candidates and `twice` holds
-        the digits seen in at least two cells, so `seen & ~twice` is exactly
-        the set of digits with a single remaining place.  The lowest such
-        digit is placed in the cell that holds it.
+        In a unit, `seen` unions the candidates of its cells and `twice`
+        keeps the digits that appear in at least two cells, so what is left
+        in `seen & ~twice` is exactly the digits with one possible cell.  The
+        lowest of them is placed where it belongs.
 
-        The sweep resumes at the unit of the previous hit, because fixing one
-        hidden single often exposes another in the same unit.  Any hidden
-        single is a forced deduction, so the order of hits does not change
-        the solved grid.
+        The sweep restarts at the unit of the previous hit, because a hidden
+        single often uncovers another one in the same unit.  Every hidden
+        single is forced, so the visiting order cannot change the answer.
 
-        Returns 1 when a digit was placed, 0 when no unit had one, and -1 on
-        a contradiction.
+        Returns 1 after placing, 0 when nothing is found, and -1 when the
+        placement contradicts.
         """
-        s = startbox[0]
+        base = last_unit[0]
         for k in range(27):
-            j = s + k
+            j = base + k
             if j > 26:
                 j -= 27
             unit = units[j]
             seen = 0
             twice = 0
             for cell in unit:
-                m = cand[cell]
+                m = allowed[cell]
                 if m:
                     twice |= seen & m
                     seen |= m
-            hid = seen & ~twice
-            if hid:
-                hb = hid & -hid
+            hidden = seen & ~twice
+            if hidden:
+                bit = hidden & -hidden
                 for cell in unit:
-                    if cand[cell] & hb:
-                        startbox[0] = j
-                        if not place(cell, hb):
+                    if allowed[cell] & bit:
+                        last_unit[0] = j
+                        if not assign(cell, bit):
                             return -1
                         return 1
         return 0
 
-    def search(POP=POP, PEERS=PEERS, cand=cand, uns=uns, grid=grid, pos=pos,
-               place=place, stack=stack, pop=stack.pop,
-               hidden_one=hidden_one):
-        """Search from the current state; True on a solved grid, False on
-        exhaustion.
+    def descend(BITS=BITS, PEERS=PEERS, allowed=allowed,
+                open_cells=open_cells, board=board, assign=assign,
+                queue=queue, pop=queue.pop, hidden_single=hidden_single):
+        """Search from here: True once solved, False when exhausted.
 
-        The cell scan and the value ordering are written out here rather than
-        factored into helpers: they run once per branch node, and the call
-        overhead is worth more than the readability on this workload.
+        The cell scan and the value ordering stay written out rather than
+        becoming helpers.  They run at every branch node, and on this
+        workload the call overhead costs more than the readability buys.
         """
-        # Propagate to fixpoint: naked singles first, then hidden singles,
-        # repeating until a full pass over both stages places nothing.
+        # Propagate until a whole round of both stages is silent: naked
+        # singles to drain the queue, then one hidden-single check.
         while True:
-            while stack:
+            while queue:
                 i = pop()
-                m = cand[i]
+                m = allowed[i]
                 if m == 0 or m & (m - 1):
                     continue
-                if not place(i, m):
+                if not assign(i, m):
                     return False
-            if not uns:
+            if not open_cells:
                 return True
-            h = hidden_one()
+            h = hidden_single()
             if h == 0:
                 break
             if h == -1:
                 return False
 
-        # MRV: the unsolved cell with the fewest candidates.  Ties go to the
-        # cell with the most unsolved peers (degree).  Counting degree on
-        # demand keeps every placement free of per-cell bookkeeping.
+        # MRV with degree as the tie-break: fewest candidates wins, and among
+        # equals the cell with the most unsolved peers.  Degree is counted on
+        # the spot, so placements carry no extra bookkeeping.
         best = -1
-        bestn = 10
-        bestd = -1
-        for i in uns:
-            n = POP[cand[i]]
-            if n < bestn:
+        fewest = 10
+        degree = -1
+        for i in open_cells:
+            n = BITS[allowed[i]]
+            if n < fewest:
                 best = i
-                bestn = n
-                bestd = -1
-            elif n == bestn:
+                fewest = n
+                degree = -1
+            elif n == fewest:
                 d = 0
                 for p in PEERS[i]:
-                    if cand[p]:
+                    if allowed[p]:
                         d += 1
-                if d > bestd:
+                if d > degree:
                     best = i
-                    bestd = d
+                    degree = d
 
-        # Least-constraining value: for each candidate digit, count the
-        # unsolved peers that still allow it, and try the smallest count
-        # first, because that digit removes the least from the rest of the
-        # grid.  The list is sorted on (count, bit), which is deterministic.
-        m = cand[best]
+        # Least-constraining value: try the digits that fewer unsolved peers
+        # still accept before the rest, since the first attempt then removes
+        # the least.  Sorting on (count, bit) keeps the order deterministic.
+        m = allowed[best]
         order = []
         while m:
-            b = m & -m
-            m ^= b
-            cnt = 0
+            bit = m & -m
+            m ^= bit
+            among = 0
             for p in PEERS[best]:
-                if cand[p] & b:
-                    cnt += 1
-            order.append((cnt, b))
+                if allowed[p] & bit:
+                    among += 1
+            order.append((among, bit))
         order.sort()
 
-        # Snapshot the mutable state once, then restore it before each retry:
-        # slice assignment is the cheapest way to put four lists back, and
-        # the pending-single stack is simply emptied.
-        snap = (grid[:], cand[:], uns[:], pos[:])
-        sg, sc, su, sp = snap
-        for cnt, b in order:
-            ok = place(best, b)
-            if ok and search():
+        # One snapshot of the mutable state, restored before every retry:
+        # slice assignment is the cheapest way to put the lists back, and the
+        # queue is simply emptied.
+        snap = (board[:], allowed[:], open_cells[:], slot[:])
+        sb, sa, so, ss = snap
+        for among, bit in order:
+            ok = assign(best, bit)
+            if ok and descend():
                 return True
-            grid[:] = sg
-            cand[:] = sc
-            uns[:] = su
-            pos[:] = sp
-            del stack[:]
+            board[:] = sb
+            allowed[:] = sa
+            open_cells[:] = so
+            slot[:] = ss
+            del queue[:]
         return False
 
-    if search():
-        return bytes(grid)
+    if descend():
+        return bytes(board)
     return None
 
 
-def _read_batch(path):
+def _load_batch(path):
     """Read a batch file: a count line, then that many 81-byte puzzles."""
-    data = open(path, "rb").read()
-    lines = data.split(b"\n")
-    total = int(lines[0])
-    return [lines[1 + k] for k in range(total)]
+    lines = open(path, "rb").read().split(b"\n")
+    count = int(lines[0])
+    return [lines[1 + k] for k in range(count)]
 
 
-def _write_batch(path, answers):
-    """Write one answer line per puzzle, each line ending in LF."""
+def _save_batch(path, answers):
+    """Write one answer per line, each line ending in LF."""
     open(path, "wb").write(b"\n".join(answers) + b"\n")
 
 
@@ -310,23 +309,23 @@ def main():
     indir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     name = os.listdir(indir)[0]
-    puzzles = _read_batch(indir + "/" + name)
+    puzzles = _load_batch(indir + "/" + name)
 
-    # A batch may repeat a puzzle; solve each distinct string once.  A grid
-    # with no blank is already solved and needs no search.
+    # A batch can repeat a puzzle line, so each distinct line is solved once;
+    # a line with no blank is already an answer.
     memo = {}
     answers = []
     for puz in puzzles:
-        sol = memo.get(puz)
-        if sol is None:
+        answer = memo.get(puz)
+        if answer is None:
             if b"." not in puz:
-                sol = puz
+                answer = puz
             else:
-                sol = _solve(puz)
-            memo[puz] = sol
-        answers.append(sol)
+                answer = _solve(puz)
+            memo[puz] = answer
+        answers.append(answer)
 
-    _write_batch(outdir + "/" + name[:-3] + ".out", answers)
+    _save_batch(outdir + "/" + name[:-3] + ".out", answers)
 
 
 main()
